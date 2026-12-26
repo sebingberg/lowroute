@@ -5,14 +5,34 @@ import { getPool } from "../db.js";
 
 export type BaselinesRepository = {
   readonly getByRoute: (routeKey: string) => Promise<BaselineStats | null>;
+  readonly getByRoutes: (routeKeys: readonly string[]) => Promise<BaselineStats[]>;
   readonly upsert: (baseline: BaselineStats) => Promise<void>;
 };
+
+const toBaselineStats = (row: {
+  route_key: string;
+  p20: unknown;
+  median: unknown;
+  sample_size: unknown;
+  updated_at_utc?: unknown;
+}): BaselineStats => ({
+  route_key: row.route_key,
+  p20: Money.fromDecimal(Number(row.p20), "USD"),
+  median: Money.fromDecimal(Number(row.median), "USD"),
+  sample_size: Number(row.sample_size),
+  updated_at_utc:
+    row.updated_at_utc instanceof Date
+      ? row.updated_at_utc.toISOString()
+      : row.updated_at_utc === undefined || row.updated_at_utc === null
+        ? undefined
+        : String(row.updated_at_utc),
+});
 
 export const baselinesRepository: BaselinesRepository = {
   async getByRoute(routeKey) {
     const result = await getPool().query(
       `
-        select route_key, p20, median, sample_size
+        select route_key, p20, median, sample_size, updated_at_utc
         from route_baselines
         where route_key = $1
       `,
@@ -24,12 +44,25 @@ export const baselinesRepository: BaselinesRepository = {
       return null;
     }
 
-    return {
-      route_key: row.route_key,
-      p20: Money.fromDecimal(Number(row.p20), "USD"),
-      median: Money.fromDecimal(Number(row.median), "USD"),
-      sample_size: Number(row.sample_size),
-    };
+    return toBaselineStats(row);
+  },
+
+  async getByRoutes(routeKeys) {
+    // ! Empty input is a no-op: never emit `in ()` and never touch the DB.
+    if (routeKeys.length === 0) {
+      return [];
+    }
+
+    const result = await getPool().query(
+      `
+        select route_key, p20, median, sample_size, updated_at_utc
+        from route_baselines
+        where route_key = any($1::text[])
+      `,
+      [routeKeys],
+    );
+
+    return result.rows.map(toBaselineStats);
   },
 
   async upsert(baseline) {
