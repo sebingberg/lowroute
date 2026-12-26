@@ -164,7 +164,9 @@ export const fetchCandidateOffers = async (
 export type DefaultStepsDeps = {
   readonly env?: Partial<Env>;
   readonly getByRoutes?: LoadBaselinesDeps["getByRoutes"];
+  readonly notifier?: SendAlertsOptions["notifier"];
   readonly now?: Date;
+  readonly repositories?: SendAlertsOptions["repositories"];
 };
 
 export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
@@ -217,6 +219,8 @@ export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
       sendAlerts(deals, {
         env: deps.env,
         loadBaselines: (sendOffers) => loadForOffers(sendOffers),
+        notifier: deps.notifier,
+        repositories: deps.repositories,
       } satisfies SendAlertsOptions),
   };
 };
