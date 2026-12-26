@@ -1,4 +1,12 @@
-import { type BaselineStats, Money, type NormalizedOffer, toOfferDto } from "@lowroute/domain";
+import {
+  type BaselineStats,
+  buildAlertFingerprint,
+  buildOfferFingerprint,
+  DEFAULT_ALERT_TEMPLATE_VERSION,
+  Money,
+  type NormalizedOffer,
+  toOfferDto,
+} from "@lowroute/domain";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -423,7 +431,9 @@ describe("registerWorker", () => {
   // ! L2: one merged env end-to-end. DEAL_PERCENTILE_THRESHOLD=0.5 switches the
   // ! threshold from p20 ($600) to median ($700): a $650 offer is selected AND
   // ! delivered only when the override reaches BOTH select and send. With the
-  // ! default 0.2 the same $650 offer is above p20 and selects nothing.
+  // ! default 0.2 the same $650 offer is above p20 and selects nothing. The
+  // ! SEND handler is driven below so a dropped `env: deps.env` forwarding in
+  // ! buildDefaultSteps fails here instead of silently suppressing at send.
   it("applies the env threshold override consistently at select and send", async () => {
     const midPricedOffer = {
       ...defaultStepsOffer,
@@ -431,10 +441,25 @@ describe("registerWorker", () => {
     };
     const getByRoutes = vi.fn(async () => [freshBaseline()]);
 
+    // ! Fake notifier/repositories mirror SendAlertsOptions (send-alerts.ts)
+    // ! via the new DefaultStepsDeps forwarding seam; wasSentRecently=false
+    // ! so only the threshold gate can suppress.
+    const notifier = { sendDealAlert: vi.fn().mockResolvedValue(true) };
+    const alerts = {
+      markSent: vi.fn().mockResolvedValue(undefined),
+      wasSentRecently: vi.fn().mockResolvedValue(false),
+    };
+    const offers = { upsert: vi.fn().mockResolvedValue(undefined) };
+    const thresholds = {
+      notifier,
+      repositories: { alerts, offers },
+    };
+
     const withOverride = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true, DEAL_PERCENTILE_THRESHOLD: 0.5 },
       getByRoutes,
       now: REFERENCE_NOW,
+      ...thresholds,
     });
     const enabled = createFakeBoss();
     await registerWorker(enabled.boss, withOverride, silentLogger);
@@ -452,11 +477,45 @@ describe("registerWorker", () => {
     const selectedSend = enabled.sent.find((entry) => entry.name === SEND_QUEUE);
     expect((selectedSend as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
 
+    // ! Drive SEND with exactly the enqueued payload: the $650 offer must be
+    // ! delivered (median $700 threshold), not suppressed by the default p20.
+    const sendPayload = (selectedSend as unknown as { data: SendJobData }).data;
+    await enabled.handlers.get(SEND_QUEUE)?.([job(SEND_QUEUE, sendPayload, "job-5")]);
+
+    expect(notifier.sendDealAlert).toHaveBeenCalledTimes(1);
+    expect(notifier.sendDealAlert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        normalized_payable: expect.objectContaining({ amount: 650 }),
+      }),
+    );
+    expect(offers.upsert).toHaveBeenCalledTimes(1);
+    const deliveredOffer = notifier.sendDealAlert.mock.calls[0]?.[0] as NormalizedOffer;
+    expect(deliveredOffer.normalized_payable.amount).toBe(650);
+    const offerFingerprint = buildOfferFingerprint(deliveredOffer);
+    const alertFingerprint = buildAlertFingerprint(
+      offerFingerprint,
+      "",
+      DEFAULT_ALERT_TEMPLATE_VERSION,
+    );
+    expect(alerts.markSent).toHaveBeenCalledWith(alertFingerprint, offerFingerprint);
+    // ! markSent only after a successful send: order assertion via mock calls.
+    expect(notifier.sendDealAlert.mock.invocationCallOrder[0] ?? 0).toBeLessThan(
+      alerts.markSent.mock.invocationCallOrder[0] ?? 0,
+    );
+
     // ! Same wiring, default threshold (p20 $600 < $650): nothing selected.
+    const defaultNotifier = { sendDealAlert: vi.fn().mockResolvedValue(true) };
+    const defaultAlerts = {
+      markSent: vi.fn().mockResolvedValue(undefined),
+      wasSentRecently: vi.fn().mockResolvedValue(false),
+    };
+    const defaultOffers = { upsert: vi.fn().mockResolvedValue(undefined) };
     const withDefault = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
       now: REFERENCE_NOW,
+      notifier: defaultNotifier,
+      repositories: { alerts: defaultAlerts, offers: defaultOffers },
     });
     const plain = createFakeBoss();
     await registerWorker(plain.boss, withDefault, silentLogger);
@@ -473,6 +532,12 @@ describe("registerWorker", () => {
     ]);
     const unselectedSend = plain.sent.find((entry) => entry.name === SEND_QUEUE);
     expect((unselectedSend as unknown as { data: SendJobData }).data.deals).toEqual([]);
+
+    // ! Drive SEND on the empty payload too: nothing to deliver, so the
+    // ! notifier stays silent regardless of threshold.
+    const emptyPayload = (unselectedSend as unknown as { data: SendJobData }).data;
+    await plain.handlers.get(SEND_QUEUE)?.([job(SEND_QUEUE, emptyPayload, "job-5")]);
+    expect(defaultNotifier.sendDealAlert).not.toHaveBeenCalled();
   });
 
   // ! L4 end-to-end: lowercase offer codes survive the DTO boundary and still
