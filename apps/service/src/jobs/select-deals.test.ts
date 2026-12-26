@@ -77,17 +77,20 @@ describe("selectDeals", () => {
 });
 
 // ! L4 (loader): mixed-case DB rows and requests normalize to canonical keys.
+// ! Fixed now + derived row timestamps: freshness must not race wall clock.
+const NORMALIZATION_NOW = new Date("2026-09-12T12:00:00.000Z");
 describe("loadBaselinesByRoute normalization", () => {
   it("uppercases request keys and row keys in the returned map", async () => {
     const { loadBaselinesByRoute } = await import("./load-baselines.js");
+    const fresh = new Date(NORMALIZATION_NOW.getTime() - 24 * 60 * 60 * 1000).toISOString();
     const getByRoutes = vi.fn(async () => [
-      baseline({ route_key: "eze-mia" }),
-      baseline({ route_key: "Aep-Mad" }),
+      baseline({ route_key: "eze-mia", updated_at_utc: fresh }),
+      baseline({ route_key: "Aep-Mad", updated_at_utc: fresh }),
     ]);
 
     const map = await loadBaselinesByRoute(
       ["eze-mia", "AEP-MAD", "eze-MIA"],
-      { maxAgeDays: 90, minSampleSize: 30 },
+      { maxAgeDays: 90, minSampleSize: 30, now: NORMALIZATION_NOW },
       { getByRoutes },
     );
 
