@@ -1,8 +1,9 @@
 import type { BaselineStats } from "@lowroute/domain";
 import { baselinesRepository } from "@lowroute/persistence";
 
-// ! Bounded so a large offer batch fans out at most this many concurrent
-// ! route_baselines lookups (chunked, not a sliding window).
+// ! Chunk size for getByRoutes calls: route keys are split into chunks of
+// ! this size and all chunk queries run concurrently (Promise.all), so a
+// ! large batch issues several bounded queries instead of one huge IN list.
 export const BASELINE_LOAD_CONCURRENCY = 8;
 
 export type LoadBaselinesDeps = {
@@ -19,7 +20,9 @@ export const isBaselineUsable = (
   baseline: BaselineStats,
   guards: { readonly maxAgeDays: number; readonly minSampleSize: number; readonly now: Date },
 ): boolean => {
-  if (baseline.sample_size < guards.minSampleSize) {
+  // ! Finite check first: NaN comparisons are always false, so a NaN
+  // ! sample_size would otherwise slip past the minimum guard below.
+  if (!Number.isFinite(baseline.sample_size) || baseline.sample_size < guards.minSampleSize) {
     return false;
   }
   if (baseline.updated_at_utc === undefined) {
@@ -29,8 +32,14 @@ export const isBaselineUsable = (
   if (!Number.isFinite(updatedAt)) {
     return false;
   }
+  const nowMs = guards.now.getTime();
+  // ! Future-dated rows are corrupt/clock-skewed; a negative age must not
+  // ! satisfy the staleness window.
+  if (updatedAt > nowMs) {
+    return false;
+  }
   const maxAgeMs = guards.maxAgeDays * 24 * 60 * 60 * 1000;
-  return guards.now.getTime() - updatedAt <= maxAgeMs;
+  return nowMs - updatedAt <= maxAgeMs;
 };
 
 // ! Loader failures deliberately propagate: queue.ts awaits steps.select, so a
@@ -48,9 +57,14 @@ export const loadBaselinesByRoute = async (
   }
 
   const now = guards.now ?? new Date();
+  const chunks: (readonly string[])[] = [];
   for (let offset = 0; offset < uniqueRouteKeys.length; offset += BASELINE_LOAD_CONCURRENCY) {
-    const chunk = uniqueRouteKeys.slice(offset, offset + BASELINE_LOAD_CONCURRENCY);
-    const rows = await deps.getByRoutes(chunk);
+    chunks.push(uniqueRouteKeys.slice(offset, offset + BASELINE_LOAD_CONCURRENCY));
+  }
+  // ! All chunk queries in flight together; a throw in any chunk rejects the
+  // ! whole load (fail-closed) before any baseline reaches the caller.
+  const chunkRows = await Promise.all(chunks.map((chunk) => deps.getByRoutes(chunk)));
+  for (const rows of chunkRows) {
     for (const row of rows) {
       if (!isBaselineUsable(row, { ...guards, now })) {
         continue;

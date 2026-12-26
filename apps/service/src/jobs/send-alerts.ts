@@ -34,20 +34,27 @@ export type SendAlertsOptions = {
   ) => Promise<ReadonlyMap<string, BaselineStats>>;
 };
 
-const defaultLoadBaselines: NonNullable<SendAlertsOptions["loadBaselines"]> = async (
-  offers,
-  deps,
-) => {
-  const env = readEnv(process.env);
-  return loadBaselinesByRoute(
-    offers.map((offer) => `${offer.origin}-${offer.destination}`),
-    {
-      maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
-      minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
-    },
-    deps,
-  );
-};
+// ! The default loader is built from the MERGED env (the same object used for
+// ! fingerprinting and the notifier), never a fresh process.env read: the
+// ! kill switch and guard values must follow options.env overrides too.
+// ! When BASELINE_SELECTION_ENABLED is false it returns an empty map WITHOUT
+// ! touching loadBaselinesByRoute/getByRoutes (zero route_baselines queries);
+// ! shouldAlertForDelivery then sees baseline=null and suppresses every deal.
+const buildDefaultLoadBaselines =
+  (env: Env): NonNullable<SendAlertsOptions["loadBaselines"]> =>
+  async (offers, deps) => {
+    if (!env.BASELINE_SELECTION_ENABLED) {
+      return new Map();
+    }
+    return loadBaselinesByRoute(
+      offers.map((offer) => `${offer.origin}-${offer.destination}`),
+      {
+        maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
+        minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
+      },
+      deps,
+    );
+  };
 
 export const sendAlerts = async (
   offers: NormalizedOffer[],
@@ -59,13 +66,14 @@ export const sendAlerts = async (
     alerts: alertsRepository,
     offers: offersRepository,
   };
-  const loadBaselines = options.loadBaselines ?? defaultLoadBaselines;
+  const loadBaselines = options.loadBaselines ?? buildDefaultLoadBaselines(env);
   const eligibility = buildAlertEligibilityService(env);
 
   // ! Fail-closed: a loader throw rejects the job before any upsert/send.
-  // ! When BASELINE_SELECTION_ENABLED is false the caller (queue.ts) wires a
-  // ! no-op loader returning an empty map, so this performs zero DB queries;
-  // ! in that case shouldAlertForDelivery sees baseline=null and suppresses.
+  // ! The default loader short-circuits to an empty map when
+  // ! BASELINE_SELECTION_ENABLED is false (zero DB queries); queue.ts also
+  // ! injects its own no-op loader on that path (belt and braces). Either way
+  // ! shouldAlertForDelivery sees baseline=null and suppresses.
   const baselinesByRoute = await loadBaselines(offers, {
     getByRoutes: baselinesRepository.getByRoutes,
   });

@@ -8,12 +8,32 @@ import {
 } from "@lowroute/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { buildTelegramNotifierMock } = vi.hoisted(() => ({
+const { buildTelegramNotifierMock, getByRoutesMock } = vi.hoisted(() => ({
   buildTelegramNotifierMock: vi.fn(),
+  getByRoutesMock: vi.fn(),
 }));
 
 vi.mock("@lowroute/notifications", () => ({
   buildTelegramNotifier: buildTelegramNotifierMock,
+}));
+
+// ! The default loader (no loadBaselines injection) reads baselines through
+// ! baselinesRepository.getByRoutes, so the no-injection regression test spies
+// ! at this module boundary. alerts/offers repos are faked via the options
+// ! seam in every test below and are never the real implementations.
+vi.mock("@lowroute/persistence", () => ({
+  alertsRepository: {
+    markSent: vi.fn().mockResolvedValue(undefined),
+    wasSentRecently: vi.fn().mockResolvedValue(false),
+  },
+  baselinesRepository: {
+    getByRoutes: getByRoutesMock,
+    getByRoute: vi.fn().mockResolvedValue(null),
+    upsert: vi.fn().mockResolvedValue(undefined),
+  },
+  offersRepository: {
+    upsert: vi.fn().mockResolvedValue(undefined),
+  },
 }));
 
 import { sendAlerts } from "./send-alerts.js";
@@ -55,6 +75,7 @@ const offer: NormalizedOffer = {
 
 afterEach(() => {
   buildTelegramNotifierMock.mockReset();
+  getByRoutesMock.mockReset();
 });
 
 describe("sendAlerts", () => {
@@ -286,5 +307,60 @@ describe("sendAlerts", () => {
     expect(offers.upsert).not.toHaveBeenCalled();
     expect(notifier.sendDealAlert).not.toHaveBeenCalled();
     expect(alerts.markSent).not.toHaveBeenCalled();
+  });
+
+  // ! M1 regression: the NO-INJECTION default loader must honor the merged-env
+  // ! kill switch. With BASELINE_SELECTION_ENABLED=false it returns an empty
+  // ! map without ever calling getByRoutes, so nothing is upserted or sent.
+  it("default loader never queries baselines when disabled (no loadBaselines injection)", async () => {
+    getByRoutesMock.mockResolvedValue([freshBaseline()]);
+    const notifier = {
+      sendDealAlert: vi.fn().mockResolvedValue(true),
+    };
+    const alerts = {
+      markSent: vi.fn().mockResolvedValue(undefined),
+      wasSentRecently: vi.fn().mockResolvedValue(false),
+    };
+    const offers = {
+      upsert: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const sentCount = await sendAlerts([offer], {
+      env: { BASELINE_SELECTION_ENABLED: false, TELEGRAM_CHAT_ID: "-100" },
+      notifier,
+      repositories: { alerts, offers },
+    });
+
+    expect(sentCount).toBe(0);
+    expect(getByRoutesMock).not.toHaveBeenCalled();
+    expect(offers.upsert).not.toHaveBeenCalled();
+    expect(notifier.sendDealAlert).not.toHaveBeenCalled();
+    expect(alerts.markSent).not.toHaveBeenCalled();
+  });
+
+  it("default loader queries baselines when enabled (no loadBaselines injection)", async () => {
+    getByRoutesMock.mockResolvedValue([freshBaseline()]);
+    const notifier = {
+      sendDealAlert: vi.fn().mockResolvedValue(true),
+    };
+    const alerts = {
+      markSent: vi.fn().mockResolvedValue(undefined),
+      wasSentRecently: vi.fn().mockResolvedValue(false),
+    };
+    const offers = {
+      upsert: vi.fn().mockResolvedValue(undefined),
+    };
+
+    const sentCount = await sendAlerts([offer], {
+      env: { BASELINE_SELECTION_ENABLED: true, TELEGRAM_CHAT_ID: "-100" },
+      notifier,
+      repositories: { alerts, offers },
+    });
+
+    expect(sentCount).toBe(1);
+    expect(getByRoutesMock).toHaveBeenCalledWith(["EZE-MIA"]);
+    expect(offers.upsert).toHaveBeenCalledWith(offer);
+    expect(notifier.sendDealAlert).toHaveBeenCalledWith(offer);
+    expect(alerts.markSent).toHaveBeenCalledTimes(1);
   });
 });
