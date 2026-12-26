@@ -157,12 +157,14 @@ export const fetchCandidateOffers = async (
   return perCandidate.flat();
 };
 
-// ! Test seam for the real defaultSteps wiring: env override per call and a
-// ! fakeable baseline repository. Production callers use no arguments and get
-// ! process.env + baselinesRepository.
+// ! Test seam for the real defaultSteps wiring: env override per call, a
+// ! fakeable baseline repository, and an optional fixed loader `now` so
+// ! freshness tests are deterministic (production defaults to wall clock).
+// ! Production callers use no arguments and get process.env + baselinesRepository.
 export type DefaultStepsDeps = {
   readonly env?: Partial<Env>;
   readonly getByRoutes?: LoadBaselinesDeps["getByRoutes"];
+  readonly now?: Date;
 };
 
 export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
@@ -188,6 +190,7 @@ export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
       {
         maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
         minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
+        now: deps.now,
       },
       { getByRoutes },
     );

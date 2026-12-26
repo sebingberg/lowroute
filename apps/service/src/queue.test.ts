@@ -56,12 +56,21 @@ const defaultStepsOffer: NormalizedOffer = {
   score: 900,
 };
 
+// ! Fixed reference time so freshness assertions never race the wall clock:
+// ! rows are stamped relative to NOW and the loader is given the same NOW via
+// ! guards.now (see the stale/thin test). Previously both used real new Date()
+// ! reads, so the "thin" row's freshness flipped with execution timing (L5).
+const REFERENCE_NOW = new Date("2026-09-12T12:00:00.000Z");
+const DAY_MS = 24 * 60 * 60 * 1000;
+const referenceIso = (msAgo: number): string =>
+  new Date(REFERENCE_NOW.getTime() - msAgo).toISOString();
+
 const freshBaseline = (overrides: Partial<BaselineStats> = {}): BaselineStats => ({
   route_key: "EZE-MIA",
   p20: Money.fromDecimal(600, "USD"),
   median: Money.fromDecimal(700, "USD"),
   sample_size: 40,
-  updated_at_utc: new Date().toISOString(),
+  updated_at_utc: referenceIso(DAY_MS),
   ...overrides,
 });
 
@@ -345,6 +354,7 @@ describe("registerWorker", () => {
     const steps = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const { boss, handlers, sent } = createFakeBoss();
     await registerWorker(boss, steps, silentLogger);
@@ -369,6 +379,7 @@ describe("registerWorker", () => {
     const steps = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const { boss, handlers, sent } = createFakeBoss();
     await registerWorker(boss, steps, silentLogger);
@@ -386,14 +397,13 @@ describe("registerWorker", () => {
   });
 
   it("stale or thin baseline rows are excluded by the loader guards", async () => {
-    const stale = freshBaseline({
-      updated_at_utc: new Date(Date.now() - 200 * 24 * 60 * 60 * 1000).toISOString(),
-    });
+    const stale = freshBaseline({ updated_at_utc: referenceIso(200 * DAY_MS) });
     const thin = freshBaseline({ sample_size: 5 });
     const getByRoutes = vi.fn(async () => [stale, thin]);
     const steps = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const { boss, handlers, sent } = createFakeBoss();
     await registerWorker(boss, steps, silentLogger);
@@ -424,6 +434,7 @@ describe("registerWorker", () => {
     const withOverride = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true, DEAL_PERCENTILE_THRESHOLD: 0.5 },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const enabled = createFakeBoss();
     await registerWorker(enabled.boss, withOverride, silentLogger);
@@ -445,6 +456,7 @@ describe("registerWorker", () => {
     const withDefault = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const plain = createFakeBoss();
     await registerWorker(plain.boss, withDefault, silentLogger);
@@ -470,6 +482,7 @@ describe("registerWorker", () => {
     const steps = buildDefaultSteps({
       env: { BASELINE_SELECTION_ENABLED: true },
       getByRoutes,
+      now: REFERENCE_NOW,
     });
     const { boss, handlers, sent } = createFakeBoss();
     await registerWorker(boss, steps, silentLogger);
