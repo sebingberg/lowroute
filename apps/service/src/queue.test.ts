@@ -1,7 +1,8 @@
-import { Money, toOfferDto } from "@lowroute/domain";
+import { type BaselineStats, Money, type NormalizedOffer, toOfferDto } from "@lowroute/domain";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  buildDefaultSteps,
   CHAIN_QUEUES,
   type ChainSteps,
   DEAD_LETTER_QUEUE,
@@ -29,6 +30,49 @@ const silentLogger = {
 };
 
 const job = (name: string, data: unknown, id = "job-1"): QueueJob => ({ data, id, name });
+
+// ! Real-defaultSteps fixtures: normalized payable $550 vs p20 $600 selects.
+const defaultStepsOffer: NormalizedOffer = {
+  provider: "duffel",
+  origin: "EZE",
+  destination: "MIA",
+  departure_date: "2026-10-10",
+  return_date: "2026-11-01",
+  trip_days: 22,
+  destination_tier: "far",
+  cabin: "economy",
+  max_layover_hours: 4,
+  self_transfer: false,
+  separate_tickets: false,
+  airport_change: false,
+  overnight_layover: false,
+  checked_bag_included: false,
+  carry_on_included: true,
+  connection_minutes_min: 100,
+  merchant_country: "US",
+  quoted_price: Money.fromDecimal(550, "USD"),
+  normalized_payable: Money.fromDecimal(550, "USD"),
+  payment_path: "foreign_card",
+  score: 900,
+};
+
+// ! Fixed reference time so freshness assertions never race the wall clock:
+// ! rows are stamped relative to NOW and the loader is given the same NOW via
+// ! guards.now (see the stale/thin test). Previously both used real new Date()
+// ! reads, so the "thin" row's freshness flipped with execution timing (L5).
+const REFERENCE_NOW = new Date("2026-09-12T12:00:00.000Z");
+const DAY_MS = 24 * 60 * 60 * 1000;
+const referenceIso = (msAgo: number): string =>
+  new Date(REFERENCE_NOW.getTime() - msAgo).toISOString();
+
+const freshBaseline = (overrides: Partial<BaselineStats> = {}): BaselineStats => ({
+  route_key: "EZE-MIA",
+  p20: Money.fromDecimal(600, "USD"),
+  median: Money.fromDecimal(700, "USD"),
+  sample_size: 40,
+  updated_at_utc: referenceIso(DAY_MS),
+  ...overrides,
+});
 
 const createFakeBoss = (sendResult: string | null = "job-id") => {
   const created: { name: string; options?: object }[] = [];
@@ -279,6 +323,182 @@ describe("registerWorker", () => {
     expect(seenByScore).toEqual([{ isMoney: true, quotedMinorUnits: 50000n }]);
     expect(sent).toHaveLength(1);
     expect(() => JSON.stringify(sent[0]?.data)).not.toThrow();
+  });
+
+  // ! Contract tests exercise the REAL defaultSteps wiring (buildDefaultSteps)
+  // ! through registerWorker handlers, not stubSteps.
+  it("disabled baseline selection: zero loader calls, nothing selected, empty send payload", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: false },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).not.toHaveBeenCalled();
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toEqual([]);
+  });
+
+  it("enabled baseline selection: loader populates baselines and the deal reaches SEND", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).toHaveBeenCalledWith(["EZE-MIA"]);
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
+  });
+
+  it("loader throw at select rejects the job and SEND is never enqueued", async () => {
+    const getByRoutes = vi.fn(async () => {
+      throw new Error("route_baselines unavailable");
+    });
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await expect(
+      handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]),
+    ).rejects.toThrow("route_baselines unavailable");
+
+    expect(sent.find((entry) => entry.name === SEND_QUEUE)).toBeUndefined();
+  });
+
+  it("stale or thin baseline rows are excluded by the loader guards", async () => {
+    const stale = freshBaseline({ updated_at_utc: referenceIso(200 * DAY_MS) });
+    const thin = freshBaseline({ sample_size: 5 });
+    const getByRoutes = vi.fn(async () => [stale, thin]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toEqual([]);
+  });
+
+  // ! L2: one merged env end-to-end. DEAL_PERCENTILE_THRESHOLD=0.5 switches the
+  // ! threshold from p20 ($600) to median ($700): a $650 offer is selected AND
+  // ! delivered only when the override reaches BOTH select and send. With the
+  // ! default 0.2 the same $650 offer is above p20 and selects nothing.
+  it("applies the env threshold override consistently at select and send", async () => {
+    const midPricedOffer = {
+      ...defaultStepsOffer,
+      normalized_payable: Money.fromDecimal(650, "USD"),
+    };
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+
+    const withOverride = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true, DEAL_PERCENTILE_THRESHOLD: 0.5 },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const enabled = createFakeBoss();
+    await registerWorker(enabled.boss, withOverride, silentLogger);
+    await enabled.handlers.get(SELECT_QUEUE)?.([
+      job(
+        SELECT_QUEUE,
+        {
+          offers: [toOfferDto(midPricedOffer)],
+          originQueue: SELECT_QUEUE,
+          runId: "run-1",
+        } satisfies SelectJobData,
+        "job-4",
+      ),
+    ]);
+    const selectedSend = enabled.sent.find((entry) => entry.name === SEND_QUEUE);
+    expect((selectedSend as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
+
+    // ! Same wiring, default threshold (p20 $600 < $650): nothing selected.
+    const withDefault = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const plain = createFakeBoss();
+    await registerWorker(plain.boss, withDefault, silentLogger);
+    await plain.handlers.get(SELECT_QUEUE)?.([
+      job(
+        SELECT_QUEUE,
+        {
+          offers: [toOfferDto(midPricedOffer)],
+          originQueue: SELECT_QUEUE,
+          runId: "run-1",
+        } satisfies SelectJobData,
+        "job-4",
+      ),
+    ]);
+    const unselectedSend = plain.sent.find((entry) => entry.name === SEND_QUEUE);
+    expect((unselectedSend as unknown as { data: SendJobData }).data.deals).toEqual([]);
+  });
+
+  // ! L4 end-to-end: lowercase offer codes survive the DTO boundary and still
+  // ! match the uppercase stored baseline via the canonical route key.
+  it("matches a lowercase offer end-to-end against an uppercase baseline", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+      now: REFERENCE_NOW,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const lowercaseOffer = { ...defaultStepsOffer, origin: "eze", destination: "mia" };
+    const payload = {
+      offers: [toOfferDto(lowercaseOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).toHaveBeenCalledWith(["EZE-MIA"]);
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
   });
 });
 
