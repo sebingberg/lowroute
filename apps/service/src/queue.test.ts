@@ -1,7 +1,8 @@
-import { Money, toOfferDto } from "@lowroute/domain";
+import { type BaselineStats, Money, type NormalizedOffer, toOfferDto } from "@lowroute/domain";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  buildDefaultSteps,
   CHAIN_QUEUES,
   type ChainSteps,
   DEAD_LETTER_QUEUE,
@@ -29,6 +30,40 @@ const silentLogger = {
 };
 
 const job = (name: string, data: unknown, id = "job-1"): QueueJob => ({ data, id, name });
+
+// ! Real-defaultSteps fixtures: normalized payable $550 vs p20 $600 selects.
+const defaultStepsOffer: NormalizedOffer = {
+  provider: "duffel",
+  origin: "EZE",
+  destination: "MIA",
+  departure_date: "2026-10-10",
+  return_date: "2026-11-01",
+  trip_days: 22,
+  destination_tier: "far",
+  cabin: "economy",
+  max_layover_hours: 4,
+  self_transfer: false,
+  separate_tickets: false,
+  airport_change: false,
+  overnight_layover: false,
+  checked_bag_included: false,
+  carry_on_included: true,
+  connection_minutes_min: 100,
+  merchant_country: "US",
+  quoted_price: Money.fromDecimal(550, "USD"),
+  normalized_payable: Money.fromDecimal(550, "USD"),
+  payment_path: "foreign_card",
+  score: 900,
+};
+
+const freshBaseline = (overrides: Partial<BaselineStats> = {}): BaselineStats => ({
+  route_key: "EZE-MIA",
+  p20: Money.fromDecimal(600, "USD"),
+  median: Money.fromDecimal(700, "USD"),
+  sample_size: 40,
+  updated_at_utc: new Date().toISOString(),
+  ...overrides,
+});
 
 const createFakeBoss = (sendResult: string | null = "job-id") => {
   const created: { name: string; options?: object }[] = [];
@@ -279,6 +314,100 @@ describe("registerWorker", () => {
     expect(seenByScore).toEqual([{ isMoney: true, quotedMinorUnits: 50000n }]);
     expect(sent).toHaveLength(1);
     expect(() => JSON.stringify(sent[0]?.data)).not.toThrow();
+  });
+
+  // ! Contract tests exercise the REAL defaultSteps wiring (buildDefaultSteps)
+  // ! through registerWorker handlers, not stubSteps.
+  it("disabled baseline selection: zero loader calls, nothing selected, empty send payload", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: false },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).not.toHaveBeenCalled();
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toEqual([]);
+  });
+
+  it("enabled baseline selection: loader populates baselines and the deal reaches SEND", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).toHaveBeenCalledWith(["EZE-MIA"]);
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
+  });
+
+  it("loader throw at select rejects the job and SEND is never enqueued", async () => {
+    const getByRoutes = vi.fn(async () => {
+      throw new Error("route_baselines unavailable");
+    });
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await expect(
+      handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]),
+    ).rejects.toThrow("route_baselines unavailable");
+
+    expect(sent.find((entry) => entry.name === SEND_QUEUE)).toBeUndefined();
+  });
+
+  it("stale or thin baseline rows are excluded by the loader guards", async () => {
+    const stale = freshBaseline({
+      updated_at_utc: new Date(Date.now() - 200 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    const thin = freshBaseline({ sample_size: 5 });
+    const getByRoutes = vi.fn(async () => [stale, thin]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const payload = {
+      offers: [toOfferDto(defaultStepsOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toEqual([]);
   });
 });
 

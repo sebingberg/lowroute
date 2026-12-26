@@ -4,28 +4,20 @@ import {
   buildAlertEligibilityService,
   type NormalizedOffer,
 } from "@lowroute/domain";
-import { alertsRepository } from "@lowroute/persistence";
 
-export const selectDeals = async (
+// ! Selection contract (AGENTS.md): select uses shouldAlert only. Delivery
+// ! gating (shouldAlertForDelivery + wasSentRecently cooldown) lives at the
+// ! send boundary in send-alerts.ts, immediately before upsert/send. This
+// ! step therefore has no DB seam: it is a pure function of offers + baselines.
+export const selectDeals = (
   offers: NormalizedOffer[],
   baselinesByRoute: ReadonlyMap<string, BaselineStats>,
-): Promise<NormalizedOffer[]> => {
+): NormalizedOffer[] => {
   const env = readEnv(process.env);
   const eligibility = buildAlertEligibilityService(env);
-  const selected: NormalizedOffer[] = [];
 
-  for (const offer of offers) {
+  return offers.filter((offer) => {
     const baseline = baselinesByRoute.get(`${offer.origin}-${offer.destination}`) ?? null;
-    if (
-      await eligibility.shouldAlertForDelivery(offer, baseline, {
-        telegramChatId: env.TELEGRAM_CHAT_ID,
-        alertCooldownHours: env.ALERT_COOLDOWN_HOURS,
-        wasSentRecently: alertsRepository.wasSentRecently,
-      })
-    ) {
-      selected.push(offer);
-    }
-  }
-
-  return selected;
+    return eligibility.shouldAlert(offer, baseline);
+  });
 };

@@ -56,6 +56,14 @@ const envSchema = z.object({
   TELEGRAM_ALERTS_ENABLED: booleanEnv(false),
   ALERT_DRY_RUN: booleanEnv(true),
   ALERT_COOLDOWN_HOURS: z.coerce.number().int().positive().default(24),
+  // ! Worker-level switch: when false the select step never queries
+  // ! route_baselines and passes an empty map (Phase 0 default-off so
+  // ! enabling stays a deliberate, auditable operator action).
+  BASELINE_SELECTION_ENABLED: booleanEnv(false),
+  // ! Rows older than this are treated as stale and excluded from selection.
+  BASELINE_MAX_AGE_DAYS: z.coerce.number().int().positive().default(90),
+  // ! Rows with fewer samples than this are excluded from selection.
+  BASELINE_MIN_SAMPLE_SIZE: z.coerce.number().int().min(0).default(30),
   DEFAULT_PAYMENT_PATH: z
     .enum(["foreign_card", "ar_card", "merchant_outside_ar"])
     .default("foreign_card"),
