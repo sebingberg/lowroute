@@ -22,6 +22,12 @@ import { offersHandler } from "../../apps/service/src/http/offers.js";
 const DATABASE_URL =
   process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/lowroute";
 const ROUTE_KEY = "EZE-TST";
+// ! Dedicated keys for the route_key casing cases so they never collide with
+// ! ROUTE_KEY rows in the shared cleanup below.
+const LEGACY_ROUTE_KEY_LOWER = "eze-cas";
+const LEGACY_ROUTE_KEY_UPPER = "EZE-CAS";
+const CANON_ROUTE_KEY_LOWER = "eze-can";
+const CANON_ROUTE_KEY_UPPER = "EZE-CAN";
 const TELEGRAM_CHAT_ID = "-100-test";
 const COOLDOWN_HOURS = 24;
 
@@ -108,6 +114,14 @@ const cleanup = async (offerFingerprints: string[]): Promise<void> => {
     ]);
     await pool.query("delete from offers where offer_fingerprint = any($1)", [offerFingerprints]);
     await pool.query("delete from route_baselines where route_key = $1", [ROUTE_KEY]);
+    await pool.query("delete from route_baselines where route_key = any($1::text[])", [
+      [
+        LEGACY_ROUTE_KEY_LOWER,
+        LEGACY_ROUTE_KEY_UPPER,
+        CANON_ROUTE_KEY_LOWER,
+        CANON_ROUTE_KEY_UPPER,
+      ],
+    ]);
   } catch (error) {
     if ((error as { code?: string }).code === "42P01") {
       throw new Error(
@@ -196,6 +210,43 @@ describe.skipIf(!dbReachable)("persist -> select -> send-suppress (pg)", () => {
     const refreshed = (await baselinesRepository.getByRoute(ROUTE_KEY)) as BaselineStats | null;
     expect(refreshed?.p20.amount).toBe(590);
     expect(refreshed?.sample_size).toBe(25);
+  });
+
+  it("returns legacy lowercase stored rows via case-insensitive reads", async () => {
+    await getPool().query(
+      "insert into route_baselines (route_key, p20, median, sample_size) values ($1, $2, $3, $4)",
+      [LEGACY_ROUTE_KEY_LOWER, 610, 820, 31],
+    );
+
+    const byUpperList = await baselinesRepository.getByRoutes([LEGACY_ROUTE_KEY_UPPER]);
+    expect(byUpperList).toHaveLength(1);
+    expect(byUpperList[0]?.route_key).toBe(LEGACY_ROUTE_KEY_LOWER);
+    expect(Number(byUpperList[0]?.p20.amount)).toBe(610);
+
+    const byLower = await baselinesRepository.getByRoute(LEGACY_ROUTE_KEY_LOWER);
+    expect(byLower?.route_key).toBe(LEGACY_ROUTE_KEY_LOWER);
+    expect(byLower?.median.amount).toBe(820);
+    expect(byLower?.sample_size).toBe(31);
+  });
+
+  it("canonicalizes lowercase route keys to uppercase on upsert", async () => {
+    await baselinesRepository.upsert({
+      route_key: CANON_ROUTE_KEY_LOWER,
+      p20: Money.fromDecimal(620, "USD"),
+      median: Money.fromDecimal(830, "USD"),
+      sample_size: 32,
+    });
+
+    const raw = await getPool().query(
+      "select route_key from route_baselines where route_key = $1",
+      [CANON_ROUTE_KEY_UPPER],
+    );
+    expect(raw.rowCount).toBe(1);
+    expect(raw.rows[0].route_key).toBe(CANON_ROUTE_KEY_UPPER);
+
+    const byUpper = await baselinesRepository.getByRoute(CANON_ROUTE_KEY_UPPER);
+    expect(byUpper?.route_key).toBe(CANON_ROUTE_KEY_UPPER);
+    expect(byUpper?.p20.amount).toBe(620);
   });
 
   it("marks alerts sent, suppresses within cooldown, and allows after expiry", async () => {
