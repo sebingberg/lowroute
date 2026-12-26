@@ -3,6 +3,11 @@ import { Money } from "@lowroute/domain";
 
 import { getPool } from "../db.js";
 
+// ! Canonical route_key form is uppercase ORIGIN-DESTINATION. Writes store
+// ! uppercase; reads match case-insensitively so legacy lowercase rows
+// ! (manual inserts, pre-normalization writers) remain visible.
+const normalizeRouteKey = (routeKey: string): string => routeKey.toUpperCase();
+
 export type BaselinesRepository = {
   readonly getByRoute: (routeKey: string) => Promise<BaselineStats | null>;
   readonly getByRoutes: (routeKeys: readonly string[]) => Promise<BaselineStats[]>;
@@ -34,9 +39,9 @@ export const baselinesRepository: BaselinesRepository = {
       `
         select route_key, p20, median, sample_size, updated_at_utc
         from route_baselines
-        where route_key = $1
+        where upper(route_key) = upper($1)
       `,
-      [routeKey],
+      [normalizeRouteKey(routeKey)],
     );
 
     const row = result.rows[0];
@@ -57,9 +62,9 @@ export const baselinesRepository: BaselinesRepository = {
       `
         select route_key, p20, median, sample_size, updated_at_utc
         from route_baselines
-        where route_key = any($1::text[])
+        where upper(route_key) = any($1::text[])
       `,
-      [routeKeys],
+      [routeKeys.map(normalizeRouteKey)],
     );
 
     return result.rows.map(toBaselineStats);
@@ -76,7 +81,12 @@ export const baselinesRepository: BaselinesRepository = {
           sample_size = excluded.sample_size,
           updated_at_utc = excluded.updated_at_utc
       `,
-      [baseline.route_key, baseline.p20.amount, baseline.median.amount, baseline.sample_size],
+      [
+        normalizeRouteKey(baseline.route_key),
+        baseline.p20.amount,
+        baseline.median.amount,
+        baseline.sample_size,
+      ],
     );
   },
 };
