@@ -409,6 +409,84 @@ describe("registerWorker", () => {
     expect(sendSent).toBeDefined();
     expect((sendSent as unknown as { data: SendJobData }).data.deals).toEqual([]);
   });
+
+  // ! L2: one merged env end-to-end. DEAL_PERCENTILE_THRESHOLD=0.5 switches the
+  // ! threshold from p20 ($600) to median ($700): a $650 offer is selected AND
+  // ! delivered only when the override reaches BOTH select and send. With the
+  // ! default 0.2 the same $650 offer is above p20 and selects nothing.
+  it("applies the env threshold override consistently at select and send", async () => {
+    const midPricedOffer = {
+      ...defaultStepsOffer,
+      normalized_payable: Money.fromDecimal(650, "USD"),
+    };
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+
+    const withOverride = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true, DEAL_PERCENTILE_THRESHOLD: 0.5 },
+      getByRoutes,
+    });
+    const enabled = createFakeBoss();
+    await registerWorker(enabled.boss, withOverride, silentLogger);
+    await enabled.handlers.get(SELECT_QUEUE)?.([
+      job(
+        SELECT_QUEUE,
+        {
+          offers: [toOfferDto(midPricedOffer)],
+          originQueue: SELECT_QUEUE,
+          runId: "run-1",
+        } satisfies SelectJobData,
+        "job-4",
+      ),
+    ]);
+    const selectedSend = enabled.sent.find((entry) => entry.name === SEND_QUEUE);
+    expect((selectedSend as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
+
+    // ! Same wiring, default threshold (p20 $600 < $650): nothing selected.
+    const withDefault = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+    });
+    const plain = createFakeBoss();
+    await registerWorker(plain.boss, withDefault, silentLogger);
+    await plain.handlers.get(SELECT_QUEUE)?.([
+      job(
+        SELECT_QUEUE,
+        {
+          offers: [toOfferDto(midPricedOffer)],
+          originQueue: SELECT_QUEUE,
+          runId: "run-1",
+        } satisfies SelectJobData,
+        "job-4",
+      ),
+    ]);
+    const unselectedSend = plain.sent.find((entry) => entry.name === SEND_QUEUE);
+    expect((unselectedSend as unknown as { data: SendJobData }).data.deals).toEqual([]);
+  });
+
+  // ! L4 end-to-end: lowercase offer codes survive the DTO boundary and still
+  // ! match the uppercase stored baseline via the canonical route key.
+  it("matches a lowercase offer end-to-end against an uppercase baseline", async () => {
+    const getByRoutes = vi.fn(async () => [freshBaseline()]);
+    const steps = buildDefaultSteps({
+      env: { BASELINE_SELECTION_ENABLED: true },
+      getByRoutes,
+    });
+    const { boss, handlers, sent } = createFakeBoss();
+    await registerWorker(boss, steps, silentLogger);
+
+    const lowercaseOffer = { ...defaultStepsOffer, origin: "eze", destination: "mia" };
+    const payload = {
+      offers: [toOfferDto(lowercaseOffer)],
+      originQueue: SELECT_QUEUE,
+      runId: "run-1",
+    } satisfies SelectJobData;
+    await handlers.get(SELECT_QUEUE)?.([job(SELECT_QUEUE, payload, "job-4")]);
+
+    expect(getByRoutes).toHaveBeenCalledWith(["EZE-MIA"]);
+    const sendSent = sent.find((entry) => entry.name === SEND_QUEUE);
+    expect(sendSent).toBeDefined();
+    expect((sendSent as unknown as { data: SendJobData }).data.deals).toHaveLength(1);
+  });
 });
 
 describe("fetchCandidateOffers", () => {

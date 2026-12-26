@@ -11,7 +11,7 @@ import { buildTelegramNotifier, type TelegramNotifier } from "@lowroute/notifica
 import { alertsRepository, baselinesRepository, offersRepository } from "@lowroute/persistence";
 import { pino } from "pino";
 
-import { type LoadBaselinesDeps, loadBaselinesByRoute } from "./load-baselines.js";
+import { type LoadBaselinesDeps, loadBaselinesByRoute, routeKeyFor } from "./load-baselines.js";
 
 const logger = pino({ name: "lowroute-send-alerts" });
 
@@ -47,7 +47,7 @@ const buildDefaultLoadBaselines =
       return new Map();
     }
     return loadBaselinesByRoute(
-      offers.map((offer) => `${offer.origin}-${offer.destination}`),
+      offers.map(routeKeyFor),
       {
         maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
         minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
@@ -99,7 +99,7 @@ export const sendAlerts = async (
     // ! Delivery gate runs BEFORE offers.upsert: a suppressed deal is neither
     // ! persisted nor sent (persist-then-suppress would leave orphan rows and
     // ! still need the cooldown consulted first).
-    const baseline = baselinesByRoute.get(`${offer.origin}-${offer.destination}`) ?? null;
+    const baseline = baselinesByRoute.get(routeKeyFor(offer)) ?? null;
     const deliverable = await eligibility.shouldAlertForDelivery(offer, baseline, {
       telegramChatId: env.TELEGRAM_CHAT_ID,
       alertCooldownHours: env.ALERT_COOLDOWN_HOURS,

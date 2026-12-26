@@ -1,5 +1,15 @@
-import type { BaselineStats } from "@lowroute/domain";
+import type { BaselineStats, NormalizedOffer } from "@lowroute/domain";
 import { baselinesRepository } from "@lowroute/persistence";
+
+// ! Canonical route-key form is uppercase ORIGIN-DESTINATION (AGENTS.md
+// ! Travelpayouts convention; matches toBaselineStats / route_baselines).
+// ! Every producer/consumer of route keys goes through these helpers so case
+// ! divergence (e.g. lowercase codes on an offer vs uppercase stored rows)
+// ! cannot silently suppress a deal. Do not scatter .toUpperCase() calls.
+export const normalizeRouteKey = (routeKey: string): string => routeKey.toUpperCase();
+
+export const routeKeyFor = (offer: Pick<NormalizedOffer, "origin" | "destination">): string =>
+  `${offer.origin}-${offer.destination}`.toUpperCase();
 
 // ! Chunk size for getByRoutes calls: route keys are split into chunks of
 // ! this size and all chunk queries run concurrently (Promise.all), so a
@@ -50,7 +60,9 @@ export const loadBaselinesByRoute = async (
   guards: { readonly maxAgeDays: number; readonly minSampleSize: number; readonly now?: Date },
   deps: LoadBaselinesDeps = { getByRoutes: baselinesRepository.getByRoutes },
 ): Promise<Map<string, BaselineStats>> => {
-  const uniqueRouteKeys = [...new Set(routeKeys)];
+  // ! Normalize request keys too, so callers passing verbatim (possibly
+  // ! mixed-case) keys still produce canonical lookups and dedupe together.
+  const uniqueRouteKeys = [...new Set(routeKeys.map(normalizeRouteKey))];
   const baselines = new Map<string, BaselineStats>();
   if (uniqueRouteKeys.length === 0) {
     return baselines;
@@ -69,7 +81,8 @@ export const loadBaselinesByRoute = async (
       if (!isBaselineUsable(row, { ...guards, now })) {
         continue;
       }
-      baselines.set(row.route_key, row);
+      // ! Key by the normalized row key: stored casing must not matter.
+      baselines.set(normalizeRouteKey(row.route_key), row);
     }
   }
 

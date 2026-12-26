@@ -1,5 +1,5 @@
 import { type BaselineStats, Money, type NormalizedOffer } from "@lowroute/domain";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { selectDeals } from "./select-deals.js";
 
@@ -52,5 +52,48 @@ describe("selectDeals", () => {
     const expensive = { ...offer, normalized_payable: Money.fromDecimal(800, "USD") };
     const selected = selectDeals([expensive], new Map([["EZE-MIA", baseline()]]));
     expect(selected).toEqual([]);
+  });
+
+  // ! L2: the env override must reach the eligibility service (same merged-env
+  // ! shape as sendAlerts). DEAL_PERCENTILE_THRESHOLD > 0.2 switches the
+  // ! threshold from p20 ($600) to median ($700), so a $650 offer flips from
+  // ! not-selected to selected — proving the override is actually consumed.
+  it("honors an env override for the threshold source", () => {
+    const midPriced = { ...offer, normalized_payable: Money.fromDecimal(650, "USD") };
+    const baselines = new Map([["EZE-MIA", baseline()]]);
+
+    expect(selectDeals([midPriced], baselines)).toEqual([]);
+    expect(
+      selectDeals([midPriced], baselines, { env: { DEAL_PERCENTILE_THRESHOLD: 0.5 } }),
+    ).toEqual([midPriced]);
+  });
+
+  // ! L4 (select lookup): a lowercase offer still matches the canonical map.
+  it("matches a lowercase offer against the canonical uppercase key", () => {
+    const lowercase = { ...offer, origin: "eze", destination: "mia" };
+    const selected = selectDeals([lowercase], new Map([["EZE-MIA", baseline()]]));
+    expect(selected).toEqual([lowercase]);
+  });
+});
+
+// ! L4 (loader): mixed-case DB rows and requests normalize to canonical keys.
+describe("loadBaselinesByRoute normalization", () => {
+  it("uppercases request keys and row keys in the returned map", async () => {
+    const { loadBaselinesByRoute } = await import("./load-baselines.js");
+    const getByRoutes = vi.fn(async () => [
+      baseline({ route_key: "eze-mia" }),
+      baseline({ route_key: "Aep-Mad" }),
+    ]);
+
+    const map = await loadBaselinesByRoute(
+      ["eze-mia", "AEP-MAD", "eze-MIA"],
+      { maxAgeDays: 90, minSampleSize: 30 },
+      { getByRoutes },
+    );
+
+    // ! Deduped canonical request keys reach the repository.
+    expect(getByRoutes).toHaveBeenCalledTimes(1);
+    expect(getByRoutes).toHaveBeenCalledWith(["EZE-MIA", "AEP-MAD"]);
+    expect([...map.keys()].sort()).toEqual(["AEP-MAD", "EZE-MIA"]);
   });
 });

@@ -13,7 +13,11 @@ import { pino } from "pino";
 
 import { type Candidate, discoverCandidates } from "./jobs/discover-candidates.js";
 import { type FetchOffersDeps, fetchOffers } from "./jobs/fetch-offers.js";
-import { type LoadBaselinesDeps, loadBaselinesByRoute } from "./jobs/load-baselines.js";
+import {
+  type LoadBaselinesDeps,
+  loadBaselinesByRoute,
+  routeKeyFor,
+} from "./jobs/load-baselines.js";
 import { scoreOffers } from "./jobs/score-offers.js";
 import { selectDeals } from "./jobs/select-deals.js";
 import { type SendAlertsOptions, sendAlerts } from "./jobs/send-alerts.js";
@@ -163,10 +167,15 @@ export type DefaultStepsDeps = {
 
 export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
   const getByRoutes = deps.getByRoutes ?? baselinesRepository.getByRoutes;
+  // ! ONE merged env per step invocation (L2): the same object feeds the
+  // ! loader guards, selectDeals threshold config, and sendAlerts (which
+  // ! re-merges process.env with this override identically). No step may
+  // ! re-read process.env behind the override's back.
+  const mergedEnv = (): Env => ({ ...readEnv(process.env), ...deps.env });
   const loadForOffers = async (
     offers: NormalizedOffer[],
   ): Promise<Map<string, import("@lowroute/domain").BaselineStats>> => {
-    const env: Env = { ...readEnv(process.env), ...deps.env };
+    const env = mergedEnv();
     if (!env.BASELINE_SELECTION_ENABLED) {
       // ! Default-off worker kill switch: no baseline DB queries in either
       // ! step, and selectDeals sees baseline=null for every offer (selects
@@ -175,7 +184,7 @@ export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
       return new Map();
     }
     return loadBaselinesByRoute(
-      offers.map((offer) => `${offer.origin}-${offer.destination}`),
+      offers.map(routeKeyFor),
       {
         maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
         minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
@@ -194,7 +203,8 @@ export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
     // ! empty map (fail-closed). When disabled, loadForOffers returns an
     // ! empty map with zero DB queries (preserves the pre-Phase-0 behavior:
     // ! shouldAlert(null baseline) is false, so nothing is selected).
-    select: async (offers) => selectDeals(offers, await loadForOffers(offers)),
+    select: async (offers) =>
+      selectDeals(offers, await loadForOffers(offers), { env: mergedEnv() }),
     // ! The send step re-loads baselines through the same loader (option (a)):
     // ! the send payload carries only deals, so delivery gating needs its own
     // ! lookup. Fail-closed: loader/gate errors reject the job, nothing sent.
