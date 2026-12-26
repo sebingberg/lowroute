@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readEnv } from "@lowroute/config";
+import { type Env, readEnv } from "@lowroute/config";
 import { fromOfferDto, type NormalizedOffer, type OfferDto, toOfferDto } from "@lowroute/domain";
+import { baselinesRepository } from "@lowroute/persistence";
 import type { NormalizedSearchRequest } from "@lowroute/providers";
 import {
   type Queue as BossQueue,
@@ -12,9 +13,14 @@ import { pino } from "pino";
 
 import { type Candidate, discoverCandidates } from "./jobs/discover-candidates.js";
 import { type FetchOffersDeps, fetchOffers } from "./jobs/fetch-offers.js";
+import {
+  type LoadBaselinesDeps,
+  loadBaselinesByRoute,
+  routeKeyFor,
+} from "./jobs/load-baselines.js";
 import { scoreOffers } from "./jobs/score-offers.js";
 import { selectDeals } from "./jobs/select-deals.js";
-import { sendAlerts } from "./jobs/send-alerts.js";
+import { type SendAlertsOptions, sendAlerts } from "./jobs/send-alerts.js";
 
 export const DISCOVER_QUEUE = "lowroute.discover";
 export const FETCH_QUEUE = "lowroute.fetch";
@@ -151,16 +157,71 @@ export const fetchCandidateOffers = async (
   return perCandidate.flat();
 };
 
-export const defaultSteps: ChainSteps = {
-  discover: () => discoverCandidates(),
-  fetch: (candidates) => fetchCandidateOffers(candidates),
-  score: (offers) => scoreOffers(offers),
-  // ! Stub until Plan A lands: empty baselines force baseline=null, so selection
-  // ! currently applies cooldown gating only. Replace with a baseline-repository
-  // ! lookup before wiring real provider fetch.
-  select: (offers) => selectDeals(offers, new Map()),
-  send: (deals) => sendAlerts(deals),
+// ! Test seam for the real defaultSteps wiring: env override per call, a
+// ! fakeable baseline repository, and an optional fixed loader `now` so
+// ! freshness tests are deterministic (production defaults to wall clock).
+// ! Production callers use no arguments and get process.env + baselinesRepository.
+export type DefaultStepsDeps = {
+  readonly env?: Partial<Env>;
+  readonly getByRoutes?: LoadBaselinesDeps["getByRoutes"];
+  readonly now?: Date;
 };
+
+export const buildDefaultSteps = (deps: DefaultStepsDeps = {}): ChainSteps => {
+  const getByRoutes = deps.getByRoutes ?? baselinesRepository.getByRoutes;
+  // ! ONE merged env per step invocation (L2): the same object feeds the
+  // ! loader guards, selectDeals threshold config, and sendAlerts (which
+  // ! re-merges process.env with this override identically). No step may
+  // ! re-read process.env behind the override's back.
+  const mergedEnv = (): Env => ({ ...readEnv(process.env), ...deps.env });
+  const loadForOffers = async (
+    offers: NormalizedOffer[],
+  ): Promise<Map<string, import("@lowroute/domain").BaselineStats>> => {
+    const env = mergedEnv();
+    if (!env.BASELINE_SELECTION_ENABLED) {
+      // ! Default-off worker kill switch: no baseline DB queries in either
+      // ! step, and selectDeals sees baseline=null for every offer (selects
+      // ! nothing). Independent of TELEGRAM_ALERTS_ENABLED / ALERT_DRY_RUN,
+      // ! which gate only the Telegram notifier at sendAlerts.
+      return new Map();
+    }
+    return loadBaselinesByRoute(
+      offers.map(routeKeyFor),
+      {
+        maxAgeDays: env.BASELINE_MAX_AGE_DAYS,
+        minSampleSize: env.BASELINE_MIN_SAMPLE_SIZE,
+        now: deps.now,
+      },
+      { getByRoutes },
+    );
+  };
+
+  return {
+    discover: () => discoverCandidates(),
+    fetch: (candidates) => fetchCandidateOffers(candidates),
+    score: (offers) => scoreOffers(offers),
+    // ! Selection contract (AGENTS.md): shouldAlert only; cooldown/delivery
+    // ! gating lives at the send boundary (sendAlerts). Loader failures
+    // ! propagate so pg-boss retries/dead-letters instead of selecting on an
+    // ! empty map (fail-closed). When disabled, loadForOffers returns an
+    // ! empty map with zero DB queries (preserves the pre-Phase-0 behavior:
+    // ! shouldAlert(null baseline) is false, so nothing is selected).
+    select: async (offers) =>
+      selectDeals(offers, await loadForOffers(offers), { env: mergedEnv() }),
+    // ! The send step re-loads baselines through the same loader (option (a)):
+    // ! the send payload carries only deals, so delivery gating needs its own
+    // ! lookup. Fail-closed: loader/gate errors reject the job, nothing sent.
+    // ! The deps.getByRoutes seam overrides the repository here too, so tests
+    // ! exercising buildDefaultSteps never touch Postgres at either step.
+    send: (deals) =>
+      sendAlerts(deals, {
+        env: deps.env,
+        loadBaselines: (sendOffers) => loadForOffers(sendOffers),
+      } satisfies SendAlertsOptions),
+  };
+};
+
+export const defaultSteps: ChainSteps = buildDefaultSteps();
 
 export const resolveDiscoveryIntervalMin = (input: NodeJS.ProcessEnv = process.env): number => {
   // ! parseInt would truncate "1.5" to 1 or "45minutes" to 45; only a full
