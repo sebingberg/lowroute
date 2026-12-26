@@ -7,6 +7,10 @@ export type BaselineStats = {
   readonly p20: Money;
   readonly median: Money;
   readonly sample_size: number;
+  // ! Optional so existing constructors (provider adapter fixtures) keep
+  // ! compiling; persistence populates it from updated_at_utc for staleness
+  // ! guarding in the worker loader. Scoring/threshold logic ignores it.
+  readonly updated_at_utc?: string;
 };
 
 export type DealBaselineService = {
