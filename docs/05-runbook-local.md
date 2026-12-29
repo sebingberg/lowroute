@@ -6,6 +6,9 @@
 docker compose up -d postgres
 ```
 
+On macOS the Docker CLI can target Podman when `podman-mac-helper` owns
+`/var/run/docker.sock`; no command changes are needed.
+
 ## Prepare Environment
 
 ```bash

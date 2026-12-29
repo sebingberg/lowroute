@@ -55,7 +55,8 @@ Buenos Aires origins and prepares strict, rule-driven Telegram alert flows.
 
 - Node.js `>=24.0` (see `.nvmrc`).
 - `pnpm` `10.10.0`.
-- Docker (for local PostgreSQL via `docker compose`).
+- Docker CLI (for local PostgreSQL via `docker compose`). On macOS this can
+  target Podman through the Docker socket helper.
 
 ## Quickstart
 
