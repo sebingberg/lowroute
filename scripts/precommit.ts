@@ -10,11 +10,25 @@ type Step = {
 
 const isFast = process.argv.includes("--fast");
 
+// ! podman compose directly: the lefthook PATH has no docker binary
+// ! (the interactive `docker=podman` alias does not apply to hooks).
+const COMPOSE = "podman";
+const COMPOSE_ARGS = ["compose"];
+
+// ? node-pg-migrate and the smoke script read DATABASE_URL from the
+// ? environment; lefthook does not load .env. Default to the values in
+// ? docker-compose.yml (.env.example DATABASE_URL) when unset.
+const composeEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  DATABASE_URL: process.env.DATABASE_URL ?? "postgres://postgres:postgres@localhost:5432/lowroute",
+});
+
 const run = (step: Step): void => {
   process.stdout.write(`\n==> ${step.label}\n`);
   const result = spawnSync(step.command, step.args, {
     stdio: "inherit",
     shell: false,
+    env: composeEnv(),
   });
 
   if (result.status !== 0) {
@@ -27,8 +41,8 @@ const waitForPostgres = (): void => {
 
   while (Date.now() < deadline) {
     const result = spawnSync(
-      "docker",
-      ["compose", "exec", "-T", "postgres", "pg_isready", "-U", "postgres", "-d", "lowroute"],
+      COMPOSE,
+      [...COMPOSE_ARGS, "exec", "-T", "postgres", "pg_isready", "-U", "postgres", "-d", "lowroute"],
       {
         stdio: "ignore",
         shell: false,
@@ -99,10 +113,25 @@ try {
   assertNoBuiltTests();
 
   if (!isFast) {
+    // ? podman-compose does not recognize the container created by
+    // ? docker-compose (name collision on re-up). Recreate is also
+    // ? broken there, so remove first when the name is taken.
+    const existing = spawnSync(COMPOSE, ["container", "exists", "lowroute-postgres"], {
+      stdio: "ignore",
+      shell: false,
+    });
+    if (existing.status === 0) {
+      run({
+        label: "Remove stale Postgres container",
+        command: COMPOSE,
+        args: ["rm", "-f", "lowroute-postgres"],
+      });
+    }
+
     run({
       label: "Start local Postgres",
-      command: "docker",
-      args: ["compose", "up", "-d", "postgres"],
+      command: COMPOSE,
+      args: [...COMPOSE_ARGS, "up", "-d", "postgres"],
     });
 
     process.stdout.write("\n==> Wait for local Postgres\n");
