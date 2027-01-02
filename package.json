@@ -30,7 +30,7 @@
     "@types/node": "26.2.0",
     "@types/pg": "8.23.1",
     "lefthook": "^2.1.6",
-    "markdownlint-cli2": "0.24.0",
+    "markdownlint-cli2": "0.25.0",
     "node-pg-migrate": "9.0.0",
     "pg-boss": "12.38.2",
     "tsx": "4.23.15",
